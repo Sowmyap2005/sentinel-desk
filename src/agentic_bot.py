@@ -399,6 +399,31 @@ class AgenticBot:
             res.trace.append("action-agent: no tool matched, falling back to policy")
             self._handle_question(question, res)
             return
+
+        # --- Scope guard: is this request actually IT/security related? ---
+        # _select_tool matches on phrasing/intent only (e.g. "report the
+        # suspicious activity of X"), so it will happily fire a tool for
+        # off-topic content that merely uses the right verbs. Reuse the
+        # retriever's own cosine relevance signal against the policy corpus
+        # as a cheap, already-tuned check that the topic itself belongs here
+        # before we let a tool actually run and create a record.
+        scope_results = self.bot.retriever.search(question, top_k=self.top_k)
+        best_semantic = max((r.semantic_score for r in scope_results), default=0.0)
+        if not scope_results or best_semantic < self.bot.min_semantic_score:
+            res.trace.append(
+                f"action-agent: out of scope (best_semantic={best_semantic:.2f}), tool call skipped"
+            )
+            res.route = "blocked"
+            res.answer = (
+                "That doesn't look like an IT or security policy matter I can act on, "
+                "so I haven't logged anything. If this is a personal safety emergency, "
+                "please contact local emergency services or campus/building security "
+                "directly. I can help with things like reporting phishing, filing an "
+                "IT incident, or unlocking an account."
+            )
+            res.grounded = False
+            return
+
         tool = TOOLS[tool_name]
         res.trace.append(f"action-agent: calling {tool_name}()")
         # The tool's argument is just the user's question text as context.
