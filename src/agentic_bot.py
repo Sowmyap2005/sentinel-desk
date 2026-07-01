@@ -403,16 +403,18 @@ class AgenticBot:
         # --- Scope guard: is this request actually IT/security related? ---
         # _select_tool matches on phrasing/intent only (e.g. "report the
         # suspicious activity of X"), so it will happily fire a tool for
-        # off-topic content that merely uses the right verbs. Reuse the
-        # retriever's own cosine relevance signal against the policy corpus
-        # as a cheap, already-tuned check that the topic itself belongs here
-        # before we let a tool actually run and create a record.
-        scope_results = self.bot.retriever.search(question, top_k=self.top_k)
-        best_semantic = max((r.semantic_score for r in scope_results), default=0.0)
-        if not scope_results or best_semantic < self.bot.min_semantic_score:
-            res.trace.append(
-                f"action-agent: out of scope (best_semantic={best_semantic:.2f}), tool call skipped"
-            )
+        # off-topic content that merely uses the right verbs. A pure cosine
+        # check against the corpus isn't reliable here either: a short query
+        # like "report the suspicious activity of being followed by
+        # kidnappers" still scores close to incident_reporting.md, because
+        # sentence embeddings weight the generic "report suspicious
+        # activity" phrasing more than the one alarming detail buried in it.
+        # An LLM read of intent catches that; cosine alone doesn't. Use the
+        # LLM when available, and keep the cosine check as an offline
+        # fallback (imperfect, but better than nothing with no LLM).
+        in_scope, reason = self._action_scope_check(question)
+        if not in_scope:
+            res.trace.append(f"action-agent: out of scope ({reason}), tool call skipped")
             res.route = "blocked"
             res.answer = (
                 "That doesn't look like an IT or security policy matter I can act on, "
@@ -626,6 +628,40 @@ class AgenticBot:
     # ----------------------------------------------------------------- #
     # LLM-backed reasoning helpers (only called when self.llm is set)   #
     # ----------------------------------------------------------------- #
+    def _action_scope_check(self, question: str) -> Tuple[bool, str]:
+        """Is this request a genuine, safe-to-log IT/security workplace matter?
+        Returns (in_scope, reason_for_trace). LLM-based when available, since
+        a cosine check can be fooled by generic phrasing ("report the
+        suspicious activity of X") that overlaps the corpus regardless of
+        what X actually is. Falls back to the cosine relevance guard when
+        there's no LLM (offline mode) -- weaker, but still catches requests
+        with no topical overlap at all."""
+        if self.llm is not None:
+            prompt = (
+                "You are a scope guard for an internal IT/security help-desk bot. "
+                "It may take actions like filing an incident, reporting phishing, "
+                "unlocking an account, or reporting suspicious login/account activity.\n\n"
+                f"Request: {question}\n\n"
+                "Should this bot take an automated action and log a ticket for this request? "
+                "Reply NO if the request describes a personal safety emergency, physical "
+                "danger, violence, or anything unrelated to routine internal IT/security "
+                "administration -- even if it uses words like 'report' or 'suspicious'. "
+                "Reply YES only for genuine, mundane IT/security matters (lost devices, "
+                "phishing emails, account lockouts, suspicious login activity, VPN access, "
+                "forgotten passwords, and similar).\n"
+                "Reply with ONLY 'YES' or 'NO'."
+            )
+            try:
+                ans = self.llm(prompt).strip().upper()
+                return ans.startswith("Y"), f"llm-scope-check={ans[:3]}"
+            except Exception:
+                pass  # fall through to cosine check on LLM error
+
+        results = self.bot.retriever.search(question, top_k=self.top_k)
+        best_semantic = max((r.semantic_score for r in results), default=0.0)
+        in_scope = bool(results) and best_semantic >= self.bot.min_semantic_score
+        return in_scope, f"cosine-fallback={best_semantic:.2f}"
+
     def _context_answers(self, question: str, results: List[RetrievalResult]) -> bool:
         """Reflection self-check: do these passages answer the question?"""
         if self.llm is None or not results:
