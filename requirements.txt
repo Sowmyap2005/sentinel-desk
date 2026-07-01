@@ -1,0 +1,8 @@
+sentence-transformers
+rank_bm25
+numpy
+google-genai
+fastapi
+uvicorn[standard]
+pydantic
+ 
