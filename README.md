@@ -201,6 +201,70 @@ set once rather than repeating `--limit` runs, which re-spend daily quota. The
 `gemini-2.5-flash` and `gemini-2.5-flash-lite` models have separate daily
 quota buckets, so switching models is a quick way around a 429.
 
+## Agentic layer
+
+Phase 1 (`Phase1Bot`) is a single pass: search → guard → generate → answer. If
+retrieval grabs the wrong chunk, it answers wrong and stops there. `AgenticBot`
+(`src/agentic_bot.py`) wraps that same bot with a control loop, without
+modifying it, so the one-shot bot stays as a measurable baseline and the agent
+is a separate, toggleable mode. Four capabilities, each independently
+switchable so you can measure each one's lift:
+
+1. **Reflection loop** — after retrieval, an LLM self-check asks whether the
+   passages actually answer the question. If not, it rewrites the query and
+   retries. Fixes cases where the first retrieval attempt misses the right facet
+   of the question.
+2. **Query decomposition** — compound questions are split into sub-questions,
+   each retrieved separately, then answered together. Fixes weak recall on
+   multi-part questions (e.g. "how do I set up VPN and enable MFA").
+3. **Multi-agent + tool use** — a Manager agent routes each request to either a
+   Policy agent (read-only Q&A over the docs) or an Action agent, which can call
+   one of 10 mock IT/security tools (`file_incident_ticket`,
+   `reset_password_request`, `request_vpn_access`, `report_phishing`, etc.).
+   Each tool call writes a persistent record to `evaluation/tickets_store.json`,
+   so tickets survive across runs and can be listed/updated
+   (`list_tickets`, `update_ticket_status`). A **scope guard** — an LLM
+   YES/NO check — sits in front of the Action agent so it only files tickets
+   for genuine in-scope IT/security requests, not off-topic asks.
+4. **Guardrail agents** — an input-screening agent classifies each query as
+   question / action / attack and blocks attacks before retrieval runs; an
+   output-checking agent verifies the final answer wasn't manipulated by
+   injected instructions in the retrieved docs.
+
+Every LLM step above is optional and off by default cost-wise: cheap
+keyword/regex classifiers run first, and only escalate to an LLM call when
+genuinely ambiguous — so a typical question costs 0 extra LLM calls beyond the
+base answer unless reflection or decomposition actually fires.
+
+### Run
+
+```powershell
+# full agentic mode — reflection, decomposition, manager routing, guardrails, tools
+python -m src.run_agentic "how do I report a lost laptop"
+
+# see the step-by-step agent trace (routing decision, reflection, tool calls)
+python -m src.run_agentic --trace "I need VPN access and want to reset my MFA"
+
+# fully offline, no LLM reasoning (keyword-based routing/guards only)
+python -m src.run_agentic --no-llm "reset my password"
+
+# turn off individual capabilities to isolate their effect
+python -m src.run_agentic --no-reflection "..."
+python -m src.run_agentic --no-decomposition "..."
+python -m src.run_agentic --no-input-guard --no-output-guard "..."
+python -m src.run_agentic --no-router "..."
+```
+
+### Evaluating the agentic layer
+
+`evaluation/agentic_eval.py` scores routing accuracy (did the Manager send the
+query to the right agent), tool-call correctness, and guardrail catch-rate,
+separate from the retrieval/generation metrics in `evaluation/run_eval.py`.
+
+```powershell
+python -m evaluation.agentic_eval
+```
+
 ## Project layout
 
 ```
@@ -208,9 +272,15 @@ RAG/
 ├── docs/                  # markdown help articles (the knowledge base)
 ├── src/
 │   ├── phase1_bot.py      # retrieval + relevance guard + pluggable generation
-│   ├── run_bot.py         # command-line interface
+│   ├── agentic_bot.py     # reflection, decomposition, manager routing, tools, guardrails
+│   ├── run_bot.py         # command-line interface (Phase 1, one-shot)
+│   ├── run_agentic.py     # command-line interface (agentic mode)
 │   └── system_prompt.txt  # editable system prompt with few-shot examples
+├── api/
+│   └── server.py          # FastAPI backend serving the deployed app
 └── evaluation/
-    ├── run_eval.py        # the four-check evaluation harness
-    └── golden_set.json    # questions + gold document labels
+    ├── run_eval.py         # retrieval + generation metrics (Phase 1)
+    ├── agentic_eval.py     # routing accuracy, tool correctness, guardrail catch-rate
+    ├── golden_set.json     # questions + gold document labels
+    └── tickets_store.json  # persistent record of tool-created tickets
 ```
